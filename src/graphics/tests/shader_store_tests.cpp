@@ -197,6 +197,20 @@ void test_store()
     // Y otro sombreador tampoco la encuentra.
     LT_CHECK_EQ(store.has(pattern(1501)), -1);
 
+    // A translator that writes version 1 (Victory and its forks): same fingerprint, another
+    // entry name; only a store that names that version finds it.
+    std::vector<std::uint8_t> keyed_v1 = keyed;
+    keyed_v1[12] = 1;
+    const std::string name_v1 = hex(blake3(keyed_v1));
+    const ShaderStore store_v1(folder, {translation}, {1});
+    LT_CHECK(store_v1.path_of(console_code) == folder / name_v1.substr(0, 2) / name_v1.substr(2));
+    LT_CHECK_EQ(store_v1.has(console_code), -1);
+    write(store_v1.path_of(console_code), encode(other_shader));
+    LT_CHECK_EQ(store_v1.has(console_code), 0);
+    LT_CHECK(store_v1.find(console_code, found, reason) == Found::translated && found.code == other_shader.code);
+    // Without versions, the usual 2.
+    LT_CHECK(ShaderStore(folder, {translation}).path_of(console_code) == expected);
+
     write(expected, {'V', 'S', 'H', '1', 9});
     LT_CHECK(store.find(console_code, found, reason) == Found::damaged);
     fs::remove_all(folder);

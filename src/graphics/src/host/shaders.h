@@ -80,7 +80,10 @@ std::vector<std::uint8_t> encode(const Translated& shader);
 
 class ShaderStore {
 public:
-    ShaderStore(std::filesystem::path folder, std::vector<Digest> translations);
+    // `versions` gives, per fingerprint, the entry version that translator wrote with
+    // (Whiplash writes 2; Victory and other forks, 1). Missing entries mean 2.
+    ShaderStore(std::filesystem::path folder, std::vector<Digest> translations,
+                std::vector<std::uint32_t> versions = {});
 
     // El resumen del contenido de un sombreador de consola: su nombre en todas partes.
     static Digest name(std::span<const std::uint8_t> console_code);
@@ -95,6 +98,7 @@ public:
 private:
     std::filesystem::path folder_;
     std::vector<Digest> translations_;
+    std::vector<std::uint32_t> versions_;
 };
 
 // El almacén en uso, si se ha dado uno (lt::graphics::set_shader_cache).
