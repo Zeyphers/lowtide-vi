@@ -529,6 +529,31 @@ bool view_open(State& s, std::uint64_t address, Place& place, bool aligned = fal
     return false;
 }
 
+// El búfer de escritura que recibe lo que los sombreadores apuntan para quien tradujo.
+bool sink_ready(State& s)
+{
+    if (s.sink != nullptr) {
+        return true;
+    }
+    D3D12_HEAP_PROPERTIES heap{};
+    heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+    D3D12_RESOURCE_DESC description{};
+    description.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    description.Width = 4u << 20; // las marcas de Victory, las mayores, piden 512 KiB
+    description.Height = 1;
+    description.DepthOrArraySize = 1;
+    description.MipLevels = 1;
+    description.SampleDesc.Count = 1;
+    description.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    description.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    if (FAILED(s.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &description,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&s.sink)))) {
+        s.sink.Reset();
+        return false;
+    }
+    return true;
+}
+
 // Pone en la raíz de la tarjeta lo que cada etapa espera. Falso si el dibujo no se
 // puede hacer.
 bool bind_stages(State& s, Binding& binding, const HostPipeline& pipeline, BindingSide& side, bool compute)
@@ -605,8 +630,32 @@ bool bind_stages(State& s, Binding& binding, const HostPipeline& pipeline, Bindi
                 list->SetGraphicsRootShaderResourceView(parameter, address);
             }
         }
-        if (!stage.root_uavs.empty()) {
-            return note(s, "dibujo sin hacer: escribe en un búfer por raíz");
+        for (const auto& [slot, parameter] : stage.root_uavs) {
+            D3D12_GPU_VIRTUAL_ADDRESS address = 0;
+            if (slot >= first_translator_slot) {
+                if (!sink_ready(s)) {
+                    return note(s, "dibujo sin hacer: no hay búfer para lo que apunta el traductor");
+                }
+                address = s.sink->GetGPUVirtualAddress();
+                ++s.draw_notes["búfer de escritura del traductor puesto"];
+            } else {
+                // Uno del juego: solo en su sitio, para que lo escrito llegue a su memoria.
+                Place place;
+                if (slot >= 64 || side.arguments[slot].type != RootArgument::view ||
+                    !view_open(s, side.arguments[slot].value, place)) {
+                    return note(s, "dibujo sin hacer: búfer de escritura por raíz que el juego no puso o ilegible");
+                }
+                if (!place.in_place) {
+                    return note(s, "dibujo sin hacer: búfer de escritura por raíz fuera de un lote (se perdería lo escrito)");
+                }
+                address = place.address;
+                ++s.draw_notes["búfer de escritura por raíz del juego puesto, en su sitio"];
+            }
+            if (compute) {
+                list->SetComputeRootUnorderedAccessView(parameter, address);
+            } else {
+                list->SetGraphicsRootUnorderedAccessView(parameter, address);
+            }
         }
     }
     return true;
@@ -811,6 +860,7 @@ void draw_stop(State& s)
 {
     s.strides.Reset();
     s.strides_mapped = nullptr;
+    s.sink.Reset();
     s.views.Reset();
     s.samplers.Reset();
     s.target_views.Reset();
