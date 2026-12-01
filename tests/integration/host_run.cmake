@@ -1,9 +1,9 @@
 # El anfitrión ejecutando el título de prueba: lo carga, le da el control y el título
 # pasa su propia autocomprobación dentro del proceso del anfitrión.
 #
-# Una de sus comprobaciones tiene que fallar, y solo esa, porque mira algo que el
-# cargador cambia a propósito: scan.clwb busca una instrucción que el pase de
-# instrucciones ha anulado.
+# En un procesador sin CLWB una de sus comprobaciones tiene que fallar, y solo esa,
+# porque mira algo que el cargador cambia a propósito: scan.clwb busca una instrucción
+# que el pase de instrucciones ha anulado. Con CLWB no se anula nada y pasan todas.
 #
 # Uso: cmake -DHOST=<lowtide> -DTITLE=<título de prueba> -DWORK=<carpeta> -P host_run.cmake
 
@@ -27,8 +27,20 @@ function(expect text)
 endfunction()
 
 expect("arranca en")
-expect("FAIL scan.clwb")
-expect("FIXTURE FAILED (1)")
+# Si este procesador ya tiene CLWB (Ryzen Zen 2 y posteriores, Intel desde Ice Lake), el
+# pase no reescribe nada y la comprobación pasa: el título termina bien.
+string(FIND "${output}" " 0 instrucciones reescritas" native)
+if(native EQUAL -1)
+    expect("FAIL scan.clwb")
+    expect("FIXTURE FAILED (1)")
+    set(expected_code 1)
+else()
+    if(NOT output MATCHES "\nok +scan\\.clwb")
+        message(FATAL_ERROR "no pasa scan.clwb aunque no se ha reescrito nada:\n${output}\n${errors}")
+    endif()
+    expect("FIXTURE OK")
+    set(expected_code 0)
+endif()
 expect("FIN: el juego ha pedido terminar (ExitProcess)")
 
 string(REGEX MATCHALL "\nok +[a-z_.]+" passed "${output}")
@@ -36,7 +48,7 @@ list(LENGTH passed passed_count)
 if(passed_count LESS 30)
     message(FATAL_ERROR "solo pasan ${passed_count} comprobaciones del título:\n${output}")
 endif()
-if(NOT code EQUAL 1)
-    message(FATAL_ERROR "el anfitrión ha salido con ${code}; se esperaba el 1 del título\n${output}\n${errors}")
+if(NOT code EQUAL expected_code)
+    message(FATAL_ERROR "el anfitrión ha salido con ${code}; se esperaba el ${expected_code} del título\n${output}\n${errors}")
 endif()
 message(STATUS "el título de prueba se ejecuta dentro del anfitrión: ${passed_count} comprobaciones pasan")
