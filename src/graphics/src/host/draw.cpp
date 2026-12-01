@@ -278,6 +278,7 @@ void make_view(State& s, std::uint32_t index, const ViewSlot& slot)
     const D3D12_CPU_DESCRIPTOR_HANDLE handle = at(s.views, index, s.view_step);
     s.view_serial[index] = slot.serial;
     s.view_texture.erase(index);
+    s.view_written.erase(index);
     if (s.strides_mapped != nullptr && index < strides_count) {
         s.strides_mapped[index] = 0;
     }
@@ -418,6 +419,71 @@ void make_view(State& s, std::uint32_t index, const ViewSlot& slot)
         ++s.draw_notes["vistas colocadas de textura puestas"];
         return;
     }
+    if (slot.kind == view_kind::unordered && described) {
+        const This resource = reinterpret_cast<This>(slot.subject);
+        ResourceDescription description;
+        if (!resource_describe(resource, description)) {
+            null_view(s, index);
+            note(s, "vista de escritura sin recurso");
+            return;
+        }
+        D3D12_UNORDERED_ACCESS_VIEW_DESC view{};
+        std::memcpy(&view, detail.description, sizeof(view));
+        view.Format = pc_format(static_cast<std::uint32_t>(view.Format));
+        if (description.dimension == resource_dimension::buffer) {
+            std::uint8_t* data = nullptr;
+            std::uint64_t size = 0;
+            Place place;
+            if (!resource_bytes(resource, data, size) || !s.memory.view(reinterpret_cast<std::uint64_t>(data), size, place)) {
+                null_view(s, index);
+                note(s, "vista de escritura de un búfer sin memoria");
+                return;
+            }
+            if (!place.in_place) {
+                // Lo escrito en una copia no llegaría a la memoria del juego.
+                null_view(s, index);
+                note(s, "vista de escritura de un búfer fuera de un lote, sin poner");
+                return;
+            }
+            const bool raw = (view.Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW) != 0;
+            texture::Format format;
+            const std::uint64_t stride = view.Buffer.StructureByteStride != 0 ? view.Buffer.StructureByteStride
+                                         : raw ? 4
+                                         : texture::format_of(static_cast<std::uint32_t>(view.Format), format) ? format.bytes
+                                                                                                               : 0;
+            if (stride == 0 || place.offset % stride != 0) {
+                null_view(s, index);
+                note(s, "vista de escritura de un búfer que no cae en un múltiplo de su paso");
+                return;
+            }
+            view.Buffer.FirstElement += place.offset / stride;
+            view.Buffer.CounterOffsetInBytes = 0; // los contadores aparte no se llevan todavía
+            s.device->CreateUnorderedAccessView(place.buffer, nullptr, &view, handle);
+            ++s.draw_notes["vistas de escritura de búfer puestas, en su sitio"];
+            return;
+        }
+        // La textura con lo que tenga ya en la memoria del juego; desde aquí su contenido
+        // es el de la tarjeta.
+        Texture* texture = texture_with_contents(s, resource);
+        if (texture == nullptr || !texture->written) {
+            null_view(s, index);
+            ++s.draw_notes[(texture == nullptr ? std::string("vista de escritura de una textura sin pareja")
+                                        : std::string("vista de escritura de una textura que no admite escritura")) +
+                        " (dimensión " + std::to_string(description.dimension) + ", " +
+                        std::to_string(description.width) + " x " + std::to_string(description.height) + " x " +
+                        std::to_string(description.depth_or_array_size) + ", formato " +
+                        std::to_string(description.format) + ", indicadores " + std::to_string(description.flags) + ")"];
+            return;
+        }
+        texture->filled = true;
+        if (view.Format == DXGI_FORMAT_UNKNOWN) {
+            view.Format = texture->format;
+        }
+        s.device->CreateUnorderedAccessView(texture->resource.Get(), nullptr, &view, handle);
+        s.view_written[index] = resource;
+        ++s.draw_notes["vistas de escritura de textura puestas"];
+        return;
+    }
     null_view(s, index);
     note(s, slot.kind == view_kind::unordered ? "vista de escritura, todavía sin poner"
                                               : "vista sobre memoria colocada por el juego, todavía sin poner");
@@ -499,6 +565,13 @@ std::uint32_t sync_table(State& s, Binding& binding, const BindingSide& side, st
         }
         // Una textura que se va a leer tiene que estar en estado de lectura, salvo que
         // este mismo dibujo la tenga de destino.
+        const auto written = s.view_written.find(index);
+        if (written != s.view_written.end()) {
+            const auto found = s.textures.find(written->second);
+            if (found != s.textures.end()) {
+                transition(s, found->second.resource.Get(), found->second.state, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            }
+        }
         const auto textured = s.view_texture.find(index);
         if (textured != s.view_texture.end()) {
             bool is_target = textured->second == binding.depth;
@@ -777,6 +850,43 @@ bool do_draw(State& s, Binding& binding, const std::uint32_t* arguments, bool in
     return true;
 }
 
+bool do_dispatch(State& s, Binding& binding, std::uint32_t x, std::uint32_t y, std::uint32_t z)
+{
+    ++s.dispatches;
+    if (s.views == nullptr) {
+        return note(s, "cálculo sin hacer: la tarjeta no dio los montones espejo");
+    }
+    if (binding.pipeline == nullptr) {
+        return note(s, "cálculo sin hacer: sin operación puesta");
+    }
+    const HostPipeline* pipeline = pipeline_for(s, binding.pipeline);
+    if (pipeline == nullptr) {
+        return note(s, "cálculo sin hacer: su operación no se pudo crear");
+    }
+    if (!pipeline->compute) {
+        return note(s, "cálculo sin hacer: la operación puesta no es de cálculo");
+    }
+    if (x == 0 || y == 0 || z == 0) {
+        return true;
+    }
+    ID3D12GraphicsCommandList* list = s.list.Get();
+    ID3D12DescriptorHeap* heaps[2] = {s.views.Get(), s.samplers.Get()};
+    list->SetDescriptorHeaps(2, heaps);
+    list->SetPipelineState(pipeline->state.Get());
+    list->SetComputeRootSignature(pipeline->root.Get());
+    if (!bind_stages(s, binding, *pipeline, binding.compute, true)) {
+        return false;
+    }
+    list->Dispatch(x, y, z);
+    // Lo que escribe lo puede leer el siguiente: una barrera de escritura para todo.
+    D3D12_RESOURCE_BARRIER barrier{};
+    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+    list->ResourceBarrier(1, &barrier);
+    s.pending = true;
+    ++s.dispatches_done;
+    return true;
+}
+
 void clear_depth(State& s, const Op& op)
 {
     Texture* texture = texture_for(s, op.resource);
@@ -868,6 +978,7 @@ void draw_stop(State& s)
     s.view_serial.clear();
     s.sampler_serial.clear();
     s.view_texture.clear();
+    s.view_written.clear();
     s.mirrored_views_start = 0;
     s.mirrored_samplers_start = 0;
 }
@@ -959,9 +1070,12 @@ void apply(State& s, Binding& binding, const Recording& recording, const Op& op)
         do_draw(s, binding, arguments, op.kind == OpKind::draw_indexed);
         break;
     }
-    case OpKind::dispatch:
-        ++s.dispatches;
+    case OpKind::dispatch: {
+        std::uint32_t groups[3] = {};
+        std::memcpy(groups, data, op.data_bytes < sizeof(groups) ? op.data_bytes : sizeof(groups));
+        do_dispatch(s, binding, groups[0], groups[1], groups[2]);
         break;
+    }
     default:
         break;
     }
@@ -974,7 +1088,8 @@ std::vector<std::string> draw_summary(const State& s)
         return out;
     }
     out.push_back("tarjeta, dibujos: " + std::to_string(s.draws_done) + " hechos de " + std::to_string(s.draws) +
-                  " pedidos; cálculos pedidos (todavía sin ejecutar): " + std::to_string(s.dispatches));
+                  " pedidos; cálculos: " + std::to_string(s.dispatches_done) + " hechos de " +
+                  std::to_string(s.dispatches) + " pedidos");
     for (const auto& [what, count] : s.draw_notes) {
         out.push_back("tarjeta, " + what + ": " + std::to_string(count));
     }

@@ -176,17 +176,27 @@ Texture* texture_for(State& s, This title)
 
 bool make_texture(State& s, const ResourceDescription& description, Texture& made)
 {
-    if (description.dimension != resource_dimension::texture_2d || description.width == 0 ||
-        description.width > 16384 || description.height == 0) {
-        return false;
-    }
     constexpr std::uint32_t allow_render_target = 1;
     constexpr std::uint32_t allow_depth_stencil = 2;
+    constexpr std::uint32_t allow_unordered_access = 4;
     const bool depth = (description.flags & allow_depth_stencil) != 0;
+    const bool written = !depth && (description.flags & allow_unordered_access) != 0;
+    // Dos dimensiones, como hasta ahora. Una o tres solo si la tarjeta escribe en ella
+    // (tablas de color que hace un cálculo, por ejemplo): esas no se traen de la memoria
+    // del juego, porque su orden en una y tres dimensiones aún no se deshace aquí.
+    const bool flat = description.dimension == resource_dimension::texture_2d;
+    const bool other = written && (description.dimension == resource_dimension::texture_1d ||
+                                   description.dimension == resource_dimension::texture_3d);
+    if ((!flat && !other) || description.width == 0 || description.width > 16384 ||
+        (description.dimension != resource_dimension::texture_1d && description.height == 0)) {
+        return false;
+    }
     D3D12_RESOURCE_DESC desc{};
-    desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    desc.Dimension = description.dimension == resource_dimension::texture_1d   ? D3D12_RESOURCE_DIMENSION_TEXTURE1D
+                     : description.dimension == resource_dimension::texture_3d ? D3D12_RESOURCE_DIMENSION_TEXTURE3D
+                                                                                : D3D12_RESOURCE_DIMENSION_TEXTURE2D;
     desc.Width = description.width;
-    desc.Height = description.height;
+    desc.Height = description.dimension == resource_dimension::texture_1d ? 1 : description.height;
     desc.DepthOrArraySize = description.depth_or_array_size == 0 ? 1 : description.depth_or_array_size;
     desc.MipLevels = description.mip_levels == 0 ? 1 : description.mip_levels;
     const bool target = !depth && (description.flags & allow_render_target) != 0;
@@ -199,6 +209,9 @@ bool make_texture(State& s, const ResourceDescription& description, Texture& mad
     desc.Flags = depth ? D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL
                  : target ? D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
                           : D3D12_RESOURCE_FLAG_NONE;
+    if (written) {
+        desc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    }
     D3D12_HEAP_PROPERTIES heap{};
     heap.Type = D3D12_HEAP_TYPE_DEFAULT;
     made.state = depth ? D3D12_RESOURCE_STATE_DEPTH_WRITE
@@ -217,6 +230,9 @@ bool make_texture(State& s, const ResourceDescription& description, Texture& mad
     made.mips = desc.MipLevels;
     made.target = target;
     made.depth = depth;
+    made.written = written;
+    made.dimension = description.dimension;
+    made.filled = !flat; // la de una o tres dimensiones la llena la tarjeta
     made.bytes = s.device->GetResourceAllocationInfo(0, 1, &desc).SizeInBytes;
     ++s.textures_made;
     s.texture_bytes += made.bytes;

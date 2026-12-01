@@ -33,6 +33,7 @@ struct Texture {
     std::uint64_t bytes = 0;
     bool target = false;
     bool depth = false;
+    bool written = false; // admite vistas de escritura
     bool filled = false; // su contenido ya se trajo de la memoria del juego
     bool cleared = false;
     float last_clear[4] = {};
@@ -103,6 +104,7 @@ struct State {
     std::vector<std::uint64_t> view_serial;    // qué vista del juego hay en cada posición (0: ninguna fija)
     std::vector<std::uint64_t> sampler_serial;
     std::map<std::uint32_t, This> view_texture; // posiciones del espejo que miran una textura, y cuál
+    std::map<std::uint32_t, This> view_written; // las que escriben en una textura (vista de escritura), y cuál
     std::uint64_t mirrored_views_start = 0;    // el montón del juego que refleja cada espejo
     std::uint64_t mirrored_samplers_start = 0;
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> target_views; // vistas de destino, en rueda
@@ -120,6 +122,7 @@ struct State {
     std::uint64_t draws = 0;
     std::uint64_t draws_done = 0;
     std::uint64_t dispatches = 0;
+    std::uint64_t dispatches_done = 0;
     This last_presented = nullptr;
     // La mezcla de los planos presentados (compose.cpp).
     Microsoft::WRL::ComPtr<ID3D12RootSignature> compose_root;
