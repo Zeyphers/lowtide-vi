@@ -239,11 +239,13 @@ Texture* texture_with_contents(State& s, This title)
 // empieza en esa dirección y es destino de dibujo o de profundidad, su pareja: lo que
 // la tarjeta dibujó está ahí y no en la memoria del juego. Si no, una textura propia
 // por dirección y descripción, traída de la memoria del juego una vez.
-Texture* placed_texture(State& s, std::uint64_t address, const ResourceDescription& description)
+Texture* placed_texture(State& s, std::uint64_t address, const ResourceDescription& description, This& target)
 {
+    target = nullptr;
     for (auto& [title, texture] : s.textures) {
         if ((texture.target || texture.depth) && resource_address(title) == address) {
             ++s.draw_notes["vistas colocadas sobre un destino de dibujo"];
+            target = title; // su estado lo lleva la tabla, como el de cualquier destino
             return &texture;
         }
     }
@@ -265,6 +267,8 @@ Texture* placed_texture(State& s, std::uint64_t address, const ResourceDescripti
     if (!texture.target && !texture.depth && !texture.filled) {
         fill_from(s, address, description, texture);
     }
+    // Solo se lee: queda en estado de lectura desde que se trae.
+    transition(s, texture.resource.Get(), texture.state, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
     return &texture;
 }
 
@@ -399,7 +403,8 @@ void make_view(State& s, std::uint32_t index, const ViewSlot& slot)
             }
             return;
         }
-        Texture* texture = placed_texture(s, slot.subject, description);
+        This target = nullptr;
+        Texture* texture = placed_texture(s, slot.subject, description, target);
         if (texture == nullptr) {
             null_view(s, index);
             note(s, "vista colocada de una textura de forma que aún no se crea");
@@ -407,6 +412,9 @@ void make_view(State& s, std::uint32_t index, const ViewSlot& slot)
         }
         view.Format = read_format(view.Format == DXGI_FORMAT_UNKNOWN ? texture->format : view.Format);
         s.device->CreateShaderResourceView(texture->resource.Get(), &view, handle);
+        if (target != nullptr) {
+            s.view_texture[index] = target;
+        }
         ++s.draw_notes["vistas colocadas de textura puestas"];
         return;
     }
