@@ -108,6 +108,9 @@ struct State {
     std::uint32_t target_step = 0;
     std::uint32_t depth_step = 0;
     Microsoft::WRL::ComPtr<ID3D12Resource> strides; // tabla auxiliar de pasos por vista
+    // Donde escriben los sombreadores lo que es de quien tradujo (marcas, fallos de
+    // página, contadores): nadie lo lee aquí, pero sin él la tarjeta no deja dibujar.
+    Microsoft::WRL::ComPtr<ID3D12Resource> sink;
     std::uint32_t* strides_mapped = nullptr;
     std::map<std::string, std::uint64_t> draw_notes; // cuentas del camino de dibujo, por frase
     std::uint64_t draws = 0;

@@ -122,6 +122,9 @@ constexpr std::uint8_t slot_memory = 254;
 constexpr std::uint8_t slot_faults = 253;
 constexpr std::uint8_t slot_addresses = 251;
 constexpr std::uint8_t slot_nan = 250;
+// Desde aquí, las vistas de escritura sueltas son todas de quien tradujo (Whiplash y
+// Victory usan 250 a 253 para marcas, fallos de página y contadores).
+constexpr std::uint8_t first_translator_slot = 250;
 
 struct HostPipeline {
     Microsoft::WRL::ComPtr<ID3D12PipelineState> state;
