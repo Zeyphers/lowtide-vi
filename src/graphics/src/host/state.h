@@ -11,6 +11,7 @@
 #include <dxgi1_6.h>
 #include <wrl/client.h>
 
+#include "../resource_types.h"
 #include "host.h"
 #include "memory.h"
 #include "pipelines.h"
@@ -74,6 +75,9 @@ struct State {
     bool pending = false; // hay órdenes en la lista sin enviar
 
     std::map<This, Texture> textures;
+    // Las texturas de vistas sobre memoria colocada por el juego (sin objeto recurso),
+    // por su dirección y por un resumen de su descripción.
+    std::map<std::pair<std::uint64_t, std::uint64_t>, Texture> placed_textures;
     // Las operaciones de dibujo que alguna lista ha puesto: creada, o por qué no.
     struct Made {
         HostPipeline pipeline;
@@ -187,6 +191,8 @@ void flush(State& s);
 void transition(State& s, ID3D12Resource* resource, D3D12_RESOURCE_STATES& current, D3D12_RESOURCE_STATES wanted);
 // La pareja en la tarjeta de una textura del juego, creada la primera vez que hace falta.
 Texture* texture_for(State& s, This title);
+// La textura de la tarjeta para una descripción de la consola (dos dimensiones), vacía.
+bool make_texture(State& s, const graphics::ResourceDescription& description, Texture& made);
 DXGI_FORMAT typed(DXGI_FORMAT format);
 const HostPipeline* pipeline_for(State& s, const PipelineDescription* description);
 

@@ -167,9 +167,18 @@ Texture* texture_for(State& s, This title)
         return &found->second;
     }
     ResourceDescription description;
-    if (!resource_describe(title, description) || description.dimension != resource_dimension::texture_2d ||
-        description.width == 0 || description.width > 16384 || description.height == 0) {
+    Texture made;
+    if (!resource_describe(title, description) || !make_texture(s, description, made)) {
         return nullptr;
+    }
+    return &s.textures.emplace(title, std::move(made)).first->second;
+}
+
+bool make_texture(State& s, const ResourceDescription& description, Texture& made)
+{
+    if (description.dimension != resource_dimension::texture_2d || description.width == 0 ||
+        description.width > 16384 || description.height == 0) {
+        return false;
     }
     constexpr std::uint32_t allow_render_target = 1;
     constexpr std::uint32_t allow_depth_stencil = 2;
@@ -192,14 +201,13 @@ Texture* texture_for(State& s, This title)
                           : D3D12_RESOURCE_FLAG_NONE;
     D3D12_HEAP_PROPERTIES heap{};
     heap.Type = D3D12_HEAP_TYPE_DEFAULT;
-    Texture made;
     made.state = depth ? D3D12_RESOURCE_STATE_DEPTH_WRITE
                  : target ? D3D12_RESOURCE_STATE_RENDER_TARGET
                           : D3D12_RESOURCE_STATE_COPY_DEST;
     const HRESULT result = s.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, made.state, nullptr,
         IID_PPV_ARGS(&made.resource));
     if (FAILED(result)) {
-        return nullptr;
+        return false;
     }
     made.format = desc.Format;
     made.width = static_cast<std::uint32_t>(desc.Width);
@@ -212,7 +220,7 @@ Texture* texture_for(State& s, This title)
     made.bytes = s.device->GetResourceAllocationInfo(0, 1, &desc).SizeInBytes;
     ++s.textures_made;
     s.texture_bytes += made.bytes;
-    return &s.textures.emplace(title, std::move(made)).first->second;
+    return true;
 }
 
 void clear_colour(State& s, const Op& op)

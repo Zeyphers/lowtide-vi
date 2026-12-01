@@ -157,14 +157,11 @@ bool detile_guarded(const texture::Layout* layout, const std::uint8_t* tiled, st
 
 // Trae a la tarjeta el contenido de una textura del juego: cada nivel se pasa del orden
 // de la consola a filas, en un búfer de paso, y de ahí a la textura. Una sola vez.
-void fill(State& s, This title, Texture& texture)
+void fill_from(State& s, std::uint64_t address, const ResourceDescription& description, Texture& texture)
 {
     texture.filled = true;
-    ResourceDescription description;
     texture::Texture console;
-    const std::uint64_t address = resource_address(title);
-    if (address == 0 || !resource_describe(title, description) || !console_texture(description, console) ||
-        console.planes.empty()) {
+    if (address == 0 || !console_texture(description, console) || console.planes.empty()) {
         note(s, "textura sin contenido que traer (sin memoria o sin orden conocido)");
         return;
     }
@@ -217,6 +214,17 @@ void fill(State& s, This title, Texture& texture)
     s.draw_notes["bytes de texturas traídos a la tarjeta"] += brought;
 }
 
+void fill(State& s, This title, Texture& texture)
+{
+    ResourceDescription description;
+    if (!resource_describe(title, description)) {
+        texture.filled = true;
+        note(s, "textura sin contenido que traer (sin memoria o sin orden conocido)");
+        return;
+    }
+    fill_from(s, resource_address(title), description, texture);
+}
+
 // La pareja de una textura del juego con su contenido ya en la tarjeta.
 Texture* texture_with_contents(State& s, This title)
 {
@@ -225,6 +233,39 @@ Texture* texture_with_contents(State& s, This title)
         fill(s, title, *texture);
     }
     return texture;
+}
+
+// La textura de una vista sobre memoria colocada por el juego. Si un recurso del juego
+// empieza en esa dirección y es destino de dibujo o de profundidad, su pareja: lo que
+// la tarjeta dibujó está ahí y no en la memoria del juego. Si no, una textura propia
+// por dirección y descripción, traída de la memoria del juego una vez.
+Texture* placed_texture(State& s, std::uint64_t address, const ResourceDescription& description)
+{
+    for (auto& [title, texture] : s.textures) {
+        if ((texture.target || texture.depth) && resource_address(title) == address) {
+            ++s.draw_notes["vistas colocadas sobre un destino de dibujo"];
+            return &texture;
+        }
+    }
+    std::uint64_t digest = 14695981039346656037ull;
+    const auto* bytes = reinterpret_cast<const std::uint8_t*>(&description);
+    for (std::size_t index = 0; index < sizeof(description); ++index) {
+        digest = (digest ^ bytes[index]) * 1099511628211ull;
+    }
+    const std::pair<std::uint64_t, std::uint64_t> key{address, digest};
+    auto found = s.placed_textures.find(key);
+    if (found == s.placed_textures.end()) {
+        Texture made;
+        if (!make_texture(s, description, made)) {
+            return nullptr;
+        }
+        found = s.placed_textures.emplace(key, std::move(made)).first;
+    }
+    Texture& texture = found->second;
+    if (!texture.target && !texture.depth && !texture.filled) {
+        fill_from(s, address, description, texture);
+    }
+    return &texture;
 }
 
 // Pone en la posición `index` del espejo la vista del juego `slot`.
@@ -324,6 +365,49 @@ void make_view(State& s, std::uint32_t index, const ViewSlot& slot)
         s.view_texture[index] = resource;
         ++s.draw_notes[texture->target || texture->depth ? "vistas de textura puestas, sobre un destino de dibujo"
                                                          : "vistas de textura puestas, sobre una textura del juego"];
+        return;
+    }
+    if (slot.kind == view_kind::placed_shader && described && detail.placed) {
+        ResourceDescription description;
+        std::memcpy(&description, detail.placed_resource, sizeof(description));
+        D3D12_SHADER_RESOURCE_VIEW_DESC view{};
+        std::memcpy(&view, detail.description, sizeof(view));
+        view.Format = pc_format(static_cast<std::uint32_t>(view.Format));
+        if (description.dimension == resource_dimension::buffer) {
+            Place place;
+            const bool raw = (view.Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW) != 0;
+            texture::Format format;
+            const std::uint64_t stride = view.Buffer.StructureByteStride != 0 ? view.Buffer.StructureByteStride
+                                         : raw ? 4
+                                         : texture::format_of(static_cast<std::uint32_t>(view.Format), format) ? format.bytes
+                                                                                                               : 0;
+            if (description.width == 0 || !s.memory.view(slot.subject, description.width, place) || stride == 0 ||
+                place.offset % stride != 0) {
+                null_view(s, index);
+                note(s, "vista colocada de un búfer ilegible o que no cae en un múltiplo de su paso");
+                return;
+            }
+            view.Buffer.FirstElement += place.offset / stride;
+            s.device->CreateShaderResourceView(place.buffer, &view, handle);
+            ++s.draw_notes[place.in_place ? "vistas colocadas de búfer puestas, en su sitio"
+                                          : "vistas colocadas de búfer puestas, por copia"];
+            if (s.strides_mapped != nullptr && index < strides_count) {
+                s.strides_mapped[index] = view.Buffer.StructureByteStride;
+            }
+            if (!place.in_place) {
+                s.view_serial[index] = 0;
+            }
+            return;
+        }
+        Texture* texture = placed_texture(s, slot.subject, description);
+        if (texture == nullptr) {
+            null_view(s, index);
+            note(s, "vista colocada de una textura de forma que aún no se crea");
+            return;
+        }
+        view.Format = read_format(view.Format == DXGI_FORMAT_UNKNOWN ? texture->format : view.Format);
+        s.device->CreateShaderResourceView(texture->resource.Get(), &view, handle);
+        ++s.draw_notes["vistas colocadas de textura puestas"];
         return;
     }
     null_view(s, index);
