@@ -1,5 +1,6 @@
 #include "object.h"
 
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <map>
@@ -377,6 +378,7 @@ bool use_shader_cache(const std::filesystem::path& description, std::string& err
     }
     std::string folder;
     std::string precompiled;
+    std::uint32_t entry_version = 0;
     std::vector<host::Digest> translations;
     bool readable = true;
     for (std::string line; std::getline(file, line);) {
@@ -393,6 +395,8 @@ bool use_shader_cache(const std::filesystem::path& description, std::string& err
             folder = value;
         } else if (name == "precompiled") {
             precompiled = value;
+        } else if (name == "entry_version") {
+            entry_version = static_cast<std::uint32_t>(std::strtoul(value.c_str(), nullptr, 10));
         } else if (name == "translation") {
             host::Digest digest;
             readable = host::from_hex(value, digest) && readable;
@@ -409,7 +413,7 @@ bool use_shader_cache(const std::filesystem::path& description, std::string& err
         error = "la carpeta de la caché de sombreadores no existe";
         return false;
     }
-    host::use_store(std::make_unique<host::ShaderStore>(path, std::move(translations)));
+    host::use_store(std::make_unique<host::ShaderStore>(path, std::move(translations), entry_version));
     if (!precompiled.empty()) {
         use_precompiled(std::filesystem::path(std::u8string(precompiled.begin(), precompiled.end())));
     }

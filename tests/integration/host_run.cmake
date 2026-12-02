@@ -29,9 +29,13 @@ endfunction()
 expect("arranca en")
 # Si este procesador ya tiene CLWB (Ryzen Zen 2 y posteriores, Intel desde Ice Lake), el
 # pase no reescribe nada y la comprobación pasa: el título termina bien.
-string(FIND "${output}" " 0 instrucciones reescritas" native)
-if(native EQUAL -1)
-    expect("FAIL scan.clwb")
+#
+# No se decide por el número de instrucciones reescritas: un procesador con CLWB pero sin
+# otras instrucciones de consola (CLZERO, INSERTQ: p. ej. los Intel recientes) reescribe
+# alguna aunque scan.clwb pase. Se decide por lo que el propio título informa de scan.clwb.
+string(FIND "${output}" "FAIL scan.clwb" clwb_failed)
+if(NOT clwb_failed EQUAL -1)
+    expect("FIXTURE FAILED (1)")
     expect("FIXTURE FAILED (1)")
     set(expected_code 1)
 else()

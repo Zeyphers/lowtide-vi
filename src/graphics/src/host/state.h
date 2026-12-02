@@ -65,6 +65,11 @@ struct State {
     bool debug_asked = false;
     std::uint32_t shot_every = 0; // con LOWTIDE_SHOTS=<n>: una captura de la ventana cada n fotogramas
     bool debug_on = false;
+    // Con LOWTIDE_DRED=1: si la tarjeta se pierde, lo que Direct3D sabe de dónde y por qué (DRED).
+    bool dred_asked = false;
+    // Con LOWTIDE_NO_MESH=1: los dibujos de mallas no se hacen (para ver si alguno pierde la tarjeta).
+    bool no_mesh = false;
+    std::vector<std::string> dred;
 
     Microsoft::WRL::ComPtr<IDXGIFactory4> factory;
     Microsoft::WRL::ComPtr<ID3D12Device> device;
