@@ -333,7 +333,7 @@ bool locate(std::uint64_t address, host::Located& out)
         return false;
     }
     out.lot = place.lot;
-    out.section = place.section;
+    out.base = place.base;
     out.lot_bytes = place.lot_bytes;
     out.offset = place.offset;
     out.run = place.run;

@@ -83,12 +83,15 @@ CardMemory::Lot* CardMemory::lot_for(const Located& where)
     }
     Lot& lot = lots_[where.lot];
     lot.failed = true;
-    if (device3_ == nullptr || !where.openable || where.section == nullptr) {
+    if (device3_ == nullptr || !where.openable || where.base == nullptr) {
         ++lots_failed_;
         return nullptr;
     }
     const double before = now_ms();
-    if (FAILED(device3_->OpenExistingHeapFromFileMapping(static_cast<HANDLE>(where.section), IID_PPV_ARGS(&lot.heap)))) {
+    // Por su dirección y no por su sección: OpenExistingHeapFromFileMapping deja la memoria
+    // de la sección comprometida en Windows tras salir, aunque se suelte todo antes (con
+    // tarjetas NVIDIA e Intel por igual); solo se recupera reiniciando.
+    if (FAILED(device3_->OpenExistingHeapFromAddress(where.base, IID_PPV_ARGS(&lot.heap)))) {
         ++lots_failed_;
         return nullptr;
     }

@@ -88,7 +88,11 @@ bool memory_write_pages(const std::size_t* numbers, std::size_t count, std::size
 // Dónde cae, dentro de un lote de páginas físicas, lo que el juego ve en una dirección.
 struct MemoryPlace {
     std::uint64_t lot = 0;       // el lote, por su número (no se repite)
-    void* section = nullptr;     // su objeto de sección de Windows
+    // Una vista del lote entero (solo si `openable`), que sigue en pie hasta el final aunque
+    // el juego suelte el lote: la tarjeta lo abre por esta dirección. No se da la sección:
+    // abrirla con OpenExistingHeapFromFileMapping deja su memoria comprometida en Windows
+    // para siempre, incluso tras cerrarlo todo y salir; solo se recupera reiniciando.
+    void* base = nullptr;
     std::uint64_t lot_bytes = 0; // lo que mide el lote entero
     std::uint64_t offset = 0;    // dónde cae la dirección dentro del lote
     std::uint64_t run = 0;       // bytes seguidos, desde ahí, que el juego ve en el orden del lote

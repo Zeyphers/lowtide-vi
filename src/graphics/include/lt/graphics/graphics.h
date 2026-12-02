@@ -43,7 +43,7 @@ void stop_host();
 // copiarlos. Lo contesta quien reparte la memoria del juego (la capa de consola).
 struct GameMemoryPlace {
     std::uint64_t lot = 0;       // el lote, por un número que no se repite
-    void* section = nullptr;     // su objeto de sección de Windows
+    void* base = nullptr;        // una vista del lote entero, que vive hasta el final
     std::uint64_t lot_bytes = 0;
     std::uint64_t offset = 0;    // dónde cae la dirección dentro del lote
     std::uint64_t run = 0;       // bytes seguidos desde ahí en el orden del lote
