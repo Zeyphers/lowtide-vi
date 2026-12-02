@@ -80,9 +80,7 @@ std::vector<std::uint8_t> encode(const Translated& shader);
 
 class ShaderStore {
 public:
-    // `entry_version` es la versión del convertidor que escribió la caché (entra en el nombre de
-    // cada entrada): 0 es la de la capa de referencia que se leyó al escribir esto.
-    ShaderStore(std::filesystem::path folder, std::vector<Digest> translations, std::uint32_t entry_version = 0);
+    ShaderStore(std::filesystem::path folder, std::vector<Digest> translations);
 
     // El resumen del contenido de un sombreador de consola: su nombre en todas partes.
     static Digest name(std::span<const std::uint8_t> console_code);
@@ -97,7 +95,6 @@ public:
 private:
     std::filesystem::path folder_;
     std::vector<Digest> translations_;
-    std::uint32_t entry_version_;
 };
 
 // El almacén en uso, si se ha dado uno (lt::graphics::set_shader_cache).
