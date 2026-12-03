@@ -114,6 +114,21 @@ endif()
 add_test(NAME lt_graphics_host_tests COMMAND lt_graphics_host_tests)
 set_tests_properties(lt_graphics_host_tests PROPERTIES TIMEOUT 120)
 
+# The game's memory as the card reads and writes it (CardMemory with lots from the
+# console layer), compared byte for byte on the software adapter and a real card.
+add_executable(lt_graphics_memory_tests
+    tests/memory_tests.cpp)
+target_link_libraries(lt_graphics_memory_tests PRIVATE lt_graphics lt_console d3d12 dxgi d3dcompiler)
+target_include_directories(lt_graphics_memory_tests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../core/tests
+    ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_compile_definitions(lt_graphics_memory_tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+if(MSVC)
+    target_compile_options(lt_graphics_memory_tests PRIVATE /W4 /permissive- /utf-8)
+endif()
+add_test(NAME lt_graphics_memory_tests COMMAND lt_graphics_memory_tests)
+set_tests_properties(lt_graphics_memory_tests PROPERTIES TIMEOUT 300)
+
 # El almacén de sombreadores ya traducidos.
 add_executable(lt_shader_store_tests
     tests/shader_store_tests.cpp)
