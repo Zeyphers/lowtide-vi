@@ -17,6 +17,7 @@
 
 #include "descriptor.h"
 #include "device.h"
+#include "fence.h"
 #include "host/host.h"
 #include "lt/graphics/capture.h"
 #include "pipeline.h"
@@ -148,6 +149,9 @@ void do_write(const CardWrite& write)
         }
         std::memmove(reinterpret_cast<void*>(write.address), reinterpret_cast<const void*>(write.value), bytes);
         counters().card_writes_done.fetch_add(1, std::memory_order_relaxed);
+        if (bytes <= 8 && fence_written(write.address)) {
+            counters().card_writes_to_fences.fetch_add(1, std::memory_order_relaxed);
+        }
         return;
     case CardWrite::What::value:
         break;
@@ -158,6 +162,9 @@ void do_write(const CardWrite& write)
     }
     std::memcpy(reinterpret_cast<void*>(write.address), &value, bytes);
     counters().card_writes_done.fetch_add(1, std::memory_order_relaxed);
+    if (fence_written(write.address)) {
+        counters().card_writes_to_fences.fetch_add(1, std::memory_order_relaxed);
+    }
 }
 
 void WINAPI write32(This self, std::uint64_t address, std::uint32_t value, std::uint32_t, std::uint32_t)
