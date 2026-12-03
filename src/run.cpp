@@ -18,6 +18,8 @@
 
 #include <windows.h>
 
+#include <tlhelp32.h>
+
 #include "lt/console/audio.h"
 #include "lt/console/files.h"
 #include "lt/console/input.h"
@@ -143,6 +145,119 @@ void print_stack(CONTEXT context, int limit)
             void* handler_data = nullptr;
             DWORD64 establisher = 0;
             RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, context.Rip, entry, &context, &handler_data, &establisher, nullptr);
+        }
+    }
+}
+
+// Whether an address is in the game's own code (its executable or a library it ships).
+bool in_title(std::uint64_t address)
+{
+    for (const auto& module : g_title->modules()) {
+        const auto base = reinterpret_cast<std::uint64_t>(module->base);
+        if (address >= base && address < base + module->size) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// The return addresses of a suspended thread's stack, into a fixed array. Nothing here
+// allocates: the thread may hold the heap's lock until it is resumed.
+int walk_stack(CONTEXT context, DWORD64* frames, int limit)
+{
+    int count = 0;
+    while (count < limit && context.Rip != 0) {
+        frames[count++] = context.Rip;
+        DWORD64 base = 0;
+        const PRUNTIME_FUNCTION entry = RtlLookupFunctionEntry(context.Rip, &base, nullptr);
+        if (entry == nullptr) {
+            if (IsBadReadPtr(reinterpret_cast<const void*>(context.Rsp), 8)) {
+                break;
+            }
+            context.Rip = *reinterpret_cast<DWORD64*>(context.Rsp);
+            context.Rsp += 8;
+        } else {
+            void* handler_data = nullptr;
+            DWORD64 establisher = 0;
+            RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, context.Rip, entry, &context, &handler_data, &establisher, nullptr);
+        }
+    }
+    return count;
+}
+
+// At a timeout, the other threads running the game's code, with the name the game gave
+// them: what a load is waiting on is usually one of these, not the main thread. Each
+// thread is suspended only while its frames are collected, and resumed before anything
+// is printed.
+void print_other_threads(DWORD main_thread)
+{
+    constexpr int limit = 16;
+    struct Seen {
+        DWORD id;
+        int count;
+        DWORD64 frames[limit];
+    };
+    std::vector<DWORD> ids;
+    const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snapshot == INVALID_HANDLE_VALUE) {
+        return;
+    }
+    THREADENTRY32 entry{};
+    entry.dwSize = sizeof(entry);
+    for (BOOL more = Thread32First(snapshot, &entry); more; more = Thread32Next(snapshot, &entry)) {
+        if (entry.th32OwnerProcessID == GetCurrentProcessId() && entry.th32ThreadID != main_thread &&
+            entry.th32ThreadID != GetCurrentThreadId()) {
+            ids.push_back(entry.th32ThreadID);
+        }
+    }
+    CloseHandle(snapshot);
+    std::vector<Seen> seen(ids.size());
+    std::size_t kept = 0;
+    for (const DWORD id : ids) {
+        const HANDLE thread = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, FALSE, id);
+        if (thread == nullptr) {
+            continue;
+        }
+        Seen& slot = seen[kept];
+        slot.id = id;
+        slot.count = 0;
+        if (SuspendThread(thread) != static_cast<DWORD>(-1)) {
+            CONTEXT context{};
+            context.ContextFlags = CONTEXT_FULL;
+            if (GetThreadContext(thread, &context)) {
+                slot.count = walk_stack(context, slot.frames, limit);
+            }
+            ResumeThread(thread);
+        }
+        CloseHandle(thread);
+        for (int frame = 0; frame < slot.count; ++frame) {
+            if (in_title(slot.frames[frame])) {
+                ++kept;
+                break;
+            }
+        }
+    }
+    std::printf("  other threads in the game's code: %zu\n", kept);
+    for (std::size_t index = 0; index < kept; ++index) {
+        const Seen& slot = seen[index];
+        std::string name;
+        if (const HANDLE thread = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, slot.id)) {
+            PWSTR wide = nullptr;
+            if (SUCCEEDED(GetThreadDescription(thread, &wide)) && wide != nullptr) {
+                for (const wchar_t* c = wide; *c != 0; ++c) {
+                    name.push_back(*c < 0x80 ? static_cast<char>(*c) : '?');
+                }
+                LocalFree(wide);
+            }
+            CloseHandle(thread);
+        }
+        if (name.empty()) {
+            std::printf("  thread %lu\n", slot.id);
+        } else {
+            std::printf("  thread %lu, named %s\n", slot.id, name.c_str());
+        }
+        for (int frame = 0; frame < slot.count; ++frame) {
+            std::printf("    %2d  %s\n", frame, describe(slot.frames[frame]).c_str());
         }
     }
 }
@@ -664,6 +779,7 @@ int command_run(const RunOptions& options)
         GetThreadContext(thread, &context);
         std::printf("\nTIEMPO: el juego sigue en marcha tras %u s. Su hilo principal está en:\n", options.seconds);
         print_stack(context, 24);
+        print_other_threads(GetThreadId(thread));
         print_calls();
         TerminateProcess(GetCurrentProcess(), exit_timeout);
     }
