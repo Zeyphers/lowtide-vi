@@ -1,5 +1,6 @@
 #include "object.h"
 
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <map>
@@ -378,6 +379,7 @@ bool use_shader_cache(const std::filesystem::path& description, std::string& err
     std::string folder;
     std::string precompiled;
     std::vector<host::Digest> translations;
+    std::vector<std::uint32_t> versions;
     bool readable = true;
     for (std::string line; std::getline(file, line);) {
         if (!line.empty() && line.back() == '\r') {
@@ -394,13 +396,25 @@ bool use_shader_cache(const std::filesystem::path& description, std::string& err
         } else if (name == "precompiled") {
             precompiled = value;
         } else if (name == "translation") {
+            // `translation<TAB>fingerprint[<TAB>version]`: the entry version of the translator
+            // that wrote it (2 when absent, Whiplash's; 1 for Victory and its forks).
+            const std::size_t second = value.find('\t');
             host::Digest digest;
-            readable = host::from_hex(value, digest) && readable;
+            readable = host::from_hex(value.substr(0, second), digest) && readable;
+            std::uint32_t version = 2;
+            if (second != std::string::npos) {
+                const std::string text = value.substr(second + 1);
+                char* end = nullptr;
+                const unsigned long read = std::strtoul(text.c_str(), &end, 10);
+                readable = !text.empty() && end == text.c_str() + text.size() && read <= 0xffffffffUL && readable;
+                version = static_cast<std::uint32_t>(read);
+            }
             translations.push_back(digest);
+            versions.push_back(version);
         }
     }
     if (folder.empty() || translations.empty() || !readable) {
-        error = "el fichero de la caché de sombreadores no da `cache` y `translation` (64 dígitos hexadecimales)";
+        error = "the shader cache file does not give `cache` and `translation` (64 hex digits, optionally followed by the entry version)";
         return false;
     }
     std::error_code failed;
@@ -409,7 +423,7 @@ bool use_shader_cache(const std::filesystem::path& description, std::string& err
         error = "la carpeta de la caché de sombreadores no existe";
         return false;
     }
-    host::use_store(std::make_unique<host::ShaderStore>(path, std::move(translations)));
+    host::use_store(std::make_unique<host::ShaderStore>(path, std::move(translations), std::move(versions)));
     if (!precompiled.empty()) {
         use_precompiled(std::filesystem::path(std::u8string(precompiled.begin(), precompiled.end())));
     }

@@ -10,7 +10,7 @@ namespace {
 constexpr char magic_shader[4] = {'V', 'S', 'H', '1'};
 constexpr char magic_refusal[4] = {'V', 'S', 'R', '1'};
 constexpr char entry_kind[] = "shader.dxil"; // con su cero final
-constexpr std::uint32_t entry_version = 2;
+constexpr std::uint32_t default_entry_version = 2;
 
 class Reader {
 public:
@@ -240,10 +240,13 @@ std::vector<std::uint8_t> encode(const Translated& shader)
     return out;
 }
 
-ShaderStore::ShaderStore(std::filesystem::path folder, std::vector<Digest> translations)
+ShaderStore::ShaderStore(std::filesystem::path folder, std::vector<Digest> translations,
+                         std::vector<std::uint32_t> versions)
     : folder_(std::move(folder))
     , translations_(std::move(translations))
+    , versions_(std::move(versions))
 {
+    versions_.resize(translations_.size(), default_entry_version);
 }
 
 Digest ShaderStore::name(std::span<const std::uint8_t> console_code)
@@ -257,7 +260,8 @@ std::filesystem::path ShaderStore::path_of(std::span<const std::uint8_t> console
 {
     Blake3 hasher;
     hasher.update(entry_kind, sizeof(entry_kind));
-    hasher.update(&entry_version, sizeof(entry_version));
+    const std::uint32_t version = versions_.at(translation);
+    hasher.update(&version, sizeof(version));
     hasher.update(translations_.at(translation));
     hasher.update(console_code);
     const std::string text = hex(hasher.finish());
