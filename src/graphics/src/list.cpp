@@ -123,52 +123,35 @@ void note_write(This self, const CardWrite& write)
     if (self == nullptr || write.address == 0) {
         return;
     }
+    // Si la memoria se puede escribir se mira aquí, en el hilo del juego que graba (muchos
+    // a la vez), y no al enviar: preguntarlo al sistema espera a que otros hilos terminen
+    // de poner y quitar páginas, y en el hilo que envía eso frenaba todo lo enviado.
+    const std::size_t bytes = static_cast<std::size_t>(write.bytes);
+    if (!writable(write.address, bytes) ||
+        (write.what == CardWrite::What::copy && !writable(write.value, bytes))) {
+        counters().card_writes_skipped.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
     List& list = list_of(self);
     const std::lock_guard<std::mutex> lock(list.mutex);
     list.writes.push_back(write);
 }
 
-// Las zonas que ya se vieron escribibles durante un envío. Preguntar al sistema por cada
-// escritura (miles por envío) es caro: la pregunta espera a que otros hilos terminen de
-// poner y quitar páginas, y el juego las pone y quita sin parar mientras carga.
-struct Known {
-    struct Span {
-        std::uint64_t start = 0;
-        std::uint64_t end = 0;
-    };
-    Span spans[16];
-    unsigned next = 0;
-
-    bool can_write(std::uint64_t address, std::size_t size)
-    {
-        if (address + size < address) {
-            return false;
-        }
-        for (const Span& span : spans) {
-            if (address >= span.start && address + size <= span.end) {
-                return true;
-            }
-        }
-        counters().card_write_lookups.fetch_add(1, std::memory_order_relaxed);
-        if (!writable(address, size)) {
-            return false;
-        }
-        // Escribible: se recuerda la zona en la que empieza (una escritura que cruce zonas
-        // vuelve a preguntar, porque no cabe en la recordada).
-        MEMORY_BASIC_INFORMATION info;
-        if (VirtualQuery(reinterpret_cast<const void*>(address), &info, sizeof(info)) != 0) {
-            spans[next] = {reinterpret_cast<std::uint64_t>(info.BaseAddress),
-                reinterpret_cast<std::uint64_t>(info.BaseAddress) + info.RegionSize};
-            next = (next + 1) % 16;
-        }
+// La escritura al enviar, por si la memoria se soltó entre grabar y enviar.
+bool move_guarded(void* to, const void* from, std::size_t size)
+{
+    __try {
+        std::memmove(to, from, size);
         return true;
+    } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+        return false;
     }
-};
+}
 
-void do_write(const CardWrite& write, Known& known)
+void do_write(const CardWrite& write)
 {
     std::uint64_t value = write.value;
-    std::size_t bytes = static_cast<std::size_t>(write.bytes);
+    const void* from = &value;
     switch (write.what) {
     case CardWrite::What::card_time:
         value = card_clock();
@@ -180,26 +163,18 @@ void do_write(const CardWrite& write, Known& known)
         break;
     }
     case CardWrite::What::copy:
-        if (!writable(write.address, bytes) || !writable(write.value, bytes)) { // pocas: sin recordar
-            counters().card_writes_skipped.fetch_add(1, std::memory_order_relaxed);
-            return;
-        }
-        std::memmove(reinterpret_cast<void*>(write.address), reinterpret_cast<const void*>(write.value), bytes);
-        counters().card_writes_done.fetch_add(1, std::memory_order_relaxed);
-        if (bytes <= 8 && fence_written(write.address)) {
-            counters().card_writes_to_fences.fetch_add(1, std::memory_order_relaxed);
-        }
-        return;
+        from = reinterpret_cast<const void*>(write.value);
+        break;
     case CardWrite::What::value:
         break;
     }
-    if (!known.can_write(write.address, bytes)) {
+    const std::size_t bytes = static_cast<std::size_t>(write.bytes);
+    if (!move_guarded(reinterpret_cast<void*>(write.address), from, bytes)) {
         counters().card_writes_skipped.fetch_add(1, std::memory_order_relaxed);
         return;
     }
-    std::memcpy(reinterpret_cast<void*>(write.address), &value, bytes);
     counters().card_writes_done.fetch_add(1, std::memory_order_relaxed);
-    if (fence_written(write.address)) {
+    if (bytes <= 8 && fence_written(write.address)) {
         counters().card_writes_to_fences.fetch_add(1, std::memory_order_relaxed);
     }
 }
@@ -463,9 +438,8 @@ void list_submit(This list)
     // shortcut: las escrituras van todas detrás de lo reproducido, no intercaladas entre
     // las órdenes, y sin esperar a que la tarjeta lo termine (como antes, que se hacían
     // aún antes). Una señal pedida a la cola sí espera a la tarjeta.
-    Known known;
     for (const CardWrite& write : submitted.writes) {
-        do_write(write, known);
+        do_write(write);
     }
 }
 
