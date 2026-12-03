@@ -30,6 +30,16 @@ struct Allocator {
     std::uint32_t kind = 0;
 };
 
+// Una escritura que la tarjeta haría al llegar a ese punto de la lista: un valor (4 u 8
+// bytes, o la hora de la tarjeta o del sistema) o una copia entre dos direcciones.
+struct CardWrite {
+    enum class What : std::uint8_t { value, card_time, system_time, copy };
+    What what = What::value;
+    std::uint64_t address = 0;
+    std::uint64_t value = 0; // el valor, o el origen de la copia
+    std::uint64_t bytes = 0;
+};
+
 struct List {
     Object object;
     std::uint32_t kind = 0;
@@ -43,6 +53,8 @@ struct List {
     std::vector<void*> uploads;
     // Las órdenes que la tarjeta sabe ejecutar, en nuestro formato, hasta el reinicio.
     host::Recording recording;
+    // Escrituras de la tarjeta, que se hacen al enviar la lista y no al grabarla.
+    std::vector<CardWrite> writes;
 
     ~List()
     {
@@ -67,6 +79,7 @@ void free_uploads(List& list)
     }
     list.uploads.clear();
     list.recording.clear();
+    list.writes.clear();
 }
 
 std::uint32_t WINAPI list_type(This self)
@@ -99,55 +112,81 @@ std::uint64_t card_clock()
     return ticks / per_second * 100'000'000ull + ticks % per_second * 100'000'000ull / per_second;
 }
 
-// Lo que la tarjeta escribiría al llegar a ese punto de la lista. Sin tarjeta, se
-// escribe al momento, si la memoria está ahí.
-void card_write(std::uint64_t address, std::uint64_t value, std::size_t bytes)
+// Lo que la tarjeta escribiría al llegar a ese punto de la lista se apunta en la lista y
+// se hace al enviarla, no al grabarla. El juego graba la escritura de una marca («esta
+// tanda ha terminado»), pone la marca a «pendiente» al enviar y espera a verla escrita:
+// hecha al grabar, se perdía al ponerla a «pendiente», y el juego esperaba a agotar su
+// plazo. Lo mismo con una lista que se envía más de una vez.
+void note_write(This self, const CardWrite& write)
 {
-    if (address == 0) {
+    if (self == nullptr || write.address == 0) {
         return;
     }
-    if (!writable(address, bytes)) {
-        counters().card_writes_skipped.fetch_add(1, std::memory_order_relaxed);
-        return;
-    }
-    std::memcpy(reinterpret_cast<void*>(address), &value, bytes);
-    counters().card_writes_done.fetch_add(1, std::memory_order_relaxed);
+    List& list = list_of(self);
+    const std::lock_guard<std::mutex> lock(list.mutex);
+    list.writes.push_back(write);
 }
 
-void WINAPI write32(This, std::uint64_t address, std::uint32_t value, std::uint32_t, std::uint32_t)
+void do_write(const CardWrite& write)
 {
-    tally(Kind::list, 69);
-    card_write(address, value, 4);
-}
-
-void WINAPI write64(This, std::uint64_t address, std::uint64_t value, std::uint32_t, std::uint32_t flags)
-{
-    tally(Kind::list, 70);
-    enum : std::uint32_t { card_timestamp = 1, system_timestamp = 2 };
-    if (flags == card_timestamp) {
+    std::uint64_t value = write.value;
+    std::size_t bytes = static_cast<std::size_t>(write.bytes);
+    switch (write.what) {
+    case CardWrite::What::card_time:
         value = card_clock();
-    } else if (flags == system_timestamp) {
+        break;
+    case CardWrite::What::system_time: {
         LARGE_INTEGER now;
         QueryPerformanceCounter(&now);
         value = static_cast<std::uint64_t>(now.QuadPart);
+        break;
     }
-    card_write(address, value, 8);
+    case CardWrite::What::copy:
+        if (!writable(write.address, bytes) || !writable(write.value, bytes)) {
+            counters().card_writes_skipped.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        std::memmove(reinterpret_cast<void*>(write.address), reinterpret_cast<const void*>(write.value), bytes);
+        counters().card_writes_done.fetch_add(1, std::memory_order_relaxed);
+        return;
+    case CardWrite::What::value:
+        break;
+    }
+    if (!writable(write.address, bytes)) {
+        counters().card_writes_skipped.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    std::memcpy(reinterpret_cast<void*>(write.address), &value, bytes);
+    counters().card_writes_done.fetch_add(1, std::memory_order_relaxed);
+}
+
+void WINAPI write32(This self, std::uint64_t address, std::uint32_t value, std::uint32_t, std::uint32_t)
+{
+    tally(Kind::list, 69);
+    note_write(self, CardWrite{CardWrite::What::value, address, value, 4});
+}
+
+void WINAPI write64(This self, std::uint64_t address, std::uint64_t value, std::uint32_t, std::uint32_t flags)
+{
+    tally(Kind::list, 70);
+    enum : std::uint32_t { card_timestamp = 1, system_timestamp = 2 };
+    CardWrite::What what = CardWrite::What::value;
+    if (flags == card_timestamp) {
+        what = CardWrite::What::card_time;
+    } else if (flags == system_timestamp) {
+        what = CardWrite::What::system_time;
+    }
+    note_write(self, CardWrite{what, address, value, 8});
 }
 
 // Copia entre dos direcciones que haría la tarjeta.
-void WINAPI copy_memory(This, std::uint64_t destination, std::uint64_t source, std::uint64_t length, std::uint32_t)
+void WINAPI copy_memory(This self, std::uint64_t destination, std::uint64_t source, std::uint64_t length, std::uint32_t)
 {
     tally(Kind::list, 60);
     if (destination == 0 || source == 0 || length == 0) {
         return;
     }
-    const std::size_t bytes = static_cast<std::size_t>(length);
-    if (!writable(destination, bytes) || !writable(source, bytes)) {
-        counters().card_writes_skipped.fetch_add(1, std::memory_order_relaxed);
-        return;
-    }
-    std::memmove(reinterpret_cast<void*>(destination), reinterpret_cast<const void*>(source), bytes);
-    counters().card_writes_done.fetch_add(1, std::memory_order_relaxed);
+    note_write(self, CardWrite{CardWrite::What::copy, destination, source, length});
 }
 
 // Memoria de la lista hasta que se reinicie: el procesador la escribe y la tarjeta la
@@ -369,12 +408,20 @@ void list_record(This self, const host::Op& op, const void* payload, std::size_t
 
 void list_submit(This list)
 {
-    if (list == nullptr || !host::active()) {
+    if (list == nullptr) {
         return;
     }
     List& submitted = list_of(list);
     const std::lock_guard<std::mutex> lock(submitted.mutex);
-    host::replay(submitted.recording);
+    if (host::active()) {
+        host::replay(submitted.recording);
+    }
+    // shortcut: las escrituras van todas detrás de lo reproducido, no intercaladas entre
+    // las órdenes, y sin esperar a que la tarjeta lo termine (como antes, que se hacían
+    // aún antes). Una señal pedida a la cola sí espera a la tarjeta.
+    for (const CardWrite& write : submitted.writes) {
+        do_write(write);
+    }
 }
 
 HRESULT WINAPI allocator_create(This, std::uint32_t kind, const Guid* asked, This* out)
