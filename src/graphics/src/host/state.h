@@ -38,6 +38,7 @@ struct Texture {
     bool unordered = false; // la tarjeta escribe en ella por vistas de escritura
     bool filled = false; // su contenido ya se trajo de la memoria del juego
     bool placed = false; // su clave no es un recurso del juego sino una dirección de su memoria
+    bool volume = false; // a 3D texture (only ones the card writes are made); depth_or_layers is its depth
     bool cleared = false;
     float last_clear[4] = {};
 };

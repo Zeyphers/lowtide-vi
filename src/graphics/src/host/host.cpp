@@ -187,21 +187,25 @@ Texture* texture_described(State& s, This title, const ResourceDescription& desc
     if (found != s.textures.end()) {
         return &found->second;
     }
-    if (description.dimension != resource_dimension::texture_2d || description.width == 0 || description.width > 16384 ||
-        description.height == 0) {
-        return nullptr;
-    }
     constexpr std::uint32_t allow_render_target = 1;
     constexpr std::uint32_t allow_depth_stencil = 2;
+    constexpr std::uint32_t allow_unordered_access = 4;
     const bool depth = (description.flags & allow_depth_stencil) != 0;
+    const bool unordered = !depth && (description.flags & allow_unordered_access) != 0;
+    // 3D textures only when the card writes them (a colour-grading table filled by a
+    // compute pass, 33 deep): their contents never come from game memory, so `fill`,
+    // which copies layer by layer, is never asked for them.
+    const bool volume = description.dimension == resource_dimension::texture_3d && unordered;
+    if ((description.dimension != resource_dimension::texture_2d && !volume) || description.width == 0 ||
+        description.width > 16384 || description.height == 0) {
+        return nullptr;
+    }
     D3D12_RESOURCE_DESC desc{};
-    desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    desc.Dimension = volume ? D3D12_RESOURCE_DIMENSION_TEXTURE3D : D3D12_RESOURCE_DIMENSION_TEXTURE2D;
     desc.Width = description.width;
     desc.Height = description.height;
     desc.DepthOrArraySize = description.depth_or_array_size == 0 ? 1 : description.depth_or_array_size;
     desc.MipLevels = description.mip_levels == 0 ? 1 : description.mip_levels;
-    constexpr std::uint32_t allow_unordered_access = 4;
-    const bool unordered = !depth && (description.flags & allow_unordered_access) != 0;
     const bool target = !depth && ((description.flags & allow_render_target) != 0 || unordered);
     desc.Format = pc_format(description.format);
     if (target) {
@@ -235,6 +239,7 @@ Texture* texture_described(State& s, This title, const ResourceDescription& desc
     made.target = target;
     made.depth = depth;
     made.unordered = unordered;
+    made.volume = volume;
     made.bytes = s.device->GetResourceAllocationInfo(0, 1, &desc).SizeInBytes;
     ++s.textures_made;
     s.texture_bytes += made.bytes;
