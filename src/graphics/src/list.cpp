@@ -128,7 +128,33 @@ void note_write(This self, const CardWrite& write)
     list.writes.push_back(write);
 }
 
-void do_write(const CardWrite& write)
+// Lo último que se vio escribible durante un envío: las zonas de memoria del juego son
+// grandes, y preguntar al sistema por cada escritura (miles por envío) cuesta más que el
+// resto del envío.
+struct Known {
+    std::uint64_t start = 0;
+    std::uint64_t end = 0;
+
+    bool can_write(std::uint64_t address, std::size_t size)
+    {
+        if (address >= start && address + size <= end && address + size >= address) {
+            return true;
+        }
+        if (!writable(address, size)) {
+            return false;
+        }
+        // Escribible: se recuerda la zona en la que empieza (una que cruce zonas vuelve a
+        // preguntar la próxima vez, porque no cabe en la recordada).
+        MEMORY_BASIC_INFORMATION info;
+        if (VirtualQuery(reinterpret_cast<const void*>(address), &info, sizeof(info)) != 0) {
+            start = reinterpret_cast<std::uint64_t>(info.BaseAddress);
+            end = start + info.RegionSize;
+        }
+        return true;
+    }
+};
+
+void do_write(const CardWrite& write, Known& known)
 {
     std::uint64_t value = write.value;
     std::size_t bytes = static_cast<std::size_t>(write.bytes);
@@ -143,7 +169,7 @@ void do_write(const CardWrite& write)
         break;
     }
     case CardWrite::What::copy:
-        if (!writable(write.address, bytes) || !writable(write.value, bytes)) {
+        if (!writable(write.address, bytes) || !writable(write.value, bytes)) { // pocas: sin recordar
             counters().card_writes_skipped.fetch_add(1, std::memory_order_relaxed);
             return;
         }
@@ -156,7 +182,7 @@ void do_write(const CardWrite& write)
     case CardWrite::What::value:
         break;
     }
-    if (!writable(write.address, bytes)) {
+    if (!known.can_write(write.address, bytes)) {
         counters().card_writes_skipped.fetch_add(1, std::memory_order_relaxed);
         return;
     }
@@ -426,8 +452,9 @@ void list_submit(This list)
     // shortcut: las escrituras van todas detrás de lo reproducido, no intercaladas entre
     // las órdenes, y sin esperar a que la tarjeta lo termine (como antes, que se hacían
     // aún antes). Una señal pedida a la cola sí espera a la tarjeta.
+    Known known;
     for (const CardWrite& write : submitted.writes) {
-        do_write(write);
+        do_write(write, known);
     }
 }
 
