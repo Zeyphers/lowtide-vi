@@ -302,6 +302,7 @@ std::vector<std::string> summary()
     line("escrituras que haría la tarjeta, hechas al momento", all.card_writes_done);
     line("escrituras que haría la tarjeta en memoria sin acceso, no hechas", all.card_writes_skipped);
     line("escrituras que haría la tarjeta en el valor de una señal (avisan a quien espera)", all.card_writes_to_fences);
+    line("escrituras que haría la tarjeta: zonas de memoria preguntadas al sistema", all.card_write_lookups);
     return out;
 }
 

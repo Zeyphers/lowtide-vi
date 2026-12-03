@@ -128,27 +128,38 @@ void note_write(This self, const CardWrite& write)
     list.writes.push_back(write);
 }
 
-// Lo último que se vio escribible durante un envío: las zonas de memoria del juego son
-// grandes, y preguntar al sistema por cada escritura (miles por envío) cuesta más que el
-// resto del envío.
+// Las zonas que ya se vieron escribibles durante un envío. Preguntar al sistema por cada
+// escritura (miles por envío) es caro: la pregunta espera a que otros hilos terminen de
+// poner y quitar páginas, y el juego las pone y quita sin parar mientras carga.
 struct Known {
-    std::uint64_t start = 0;
-    std::uint64_t end = 0;
+    struct Span {
+        std::uint64_t start = 0;
+        std::uint64_t end = 0;
+    };
+    Span spans[16];
+    unsigned next = 0;
 
     bool can_write(std::uint64_t address, std::size_t size)
     {
-        if (address >= start && address + size <= end && address + size >= address) {
-            return true;
+        if (address + size < address) {
+            return false;
         }
+        for (const Span& span : spans) {
+            if (address >= span.start && address + size <= span.end) {
+                return true;
+            }
+        }
+        counters().card_write_lookups.fetch_add(1, std::memory_order_relaxed);
         if (!writable(address, size)) {
             return false;
         }
-        // Escribible: se recuerda la zona en la que empieza (una que cruce zonas vuelve a
-        // preguntar la próxima vez, porque no cabe en la recordada).
+        // Escribible: se recuerda la zona en la que empieza (una escritura que cruce zonas
+        // vuelve a preguntar, porque no cabe en la recordada).
         MEMORY_BASIC_INFORMATION info;
         if (VirtualQuery(reinterpret_cast<const void*>(address), &info, sizeof(info)) != 0) {
-            start = reinterpret_cast<std::uint64_t>(info.BaseAddress);
-            end = start + info.RegionSize;
+            spans[next] = {reinterpret_cast<std::uint64_t>(info.BaseAddress),
+                reinterpret_cast<std::uint64_t>(info.BaseAddress) + info.RegionSize};
+            next = (next + 1) % 16;
         }
         return true;
     }
