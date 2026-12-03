@@ -142,6 +142,10 @@ D3D12_CPU_DESCRIPTOR_HANDLE target_view(State& s, const Texture& texture, const 
             }
             mip = view.Texture2D.MipSlice;
         }
+    } else if (texture.volume) {
+        view.Format = typed(texture.format);
+        view.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE3D;
+        view.Texture3D.WSize = static_cast<UINT>(-1);
     } else {
         view.Format = typed(texture.format);
         view.ViewDimension = texture.samples > 1 ? D3D12_RTV_DIMENSION_TEXTURE2DMS : D3D12_RTV_DIMENSION_TEXTURE2D;
@@ -404,9 +408,14 @@ void put_texture_view(State& s, std::uint32_t index, Texture& texture, This key,
     } else {
         view = D3D12_SHADER_RESOURCE_VIEW_DESC{};
         view.Format = read_format(texture.format);
-        view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
         view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-        view.Texture2D.MipLevels = texture.mips;
+        if (texture.volume) {
+            view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
+            view.Texture3D.MipLevels = texture.mips;
+        } else {
+            view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+            view.Texture2D.MipLevels = texture.mips;
+        }
     }
     s.device->CreateShaderResourceView(texture.resource.Get(), &view, at(s.views, index, s.view_step));
     s.view_texture[index] = key;
@@ -593,7 +602,15 @@ void make_view(State& s, std::uint32_t index, const ViewSlot& slot)
         Texture* texture = resource != nullptr ? texture_for(s, resource) : nullptr;
         if (texture == nullptr || !texture->unordered) {
             null_view(s, index);
-            note(s, "vista de escritura de una textura sin pareja en la que se pueda escribir");
+            // Which of the three it is decides what to build next.
+            if (resource == nullptr) {
+                note(s, "write view of a texture placed by the game, not set (placed write views are not made yet)");
+            } else if (texture == nullptr) {
+                ++s.draw_notes["write view of a texture with no pair (dimension " + std::to_string(description.dimension) +
+                               ", " + std::to_string(description.depth_or_array_size) + " layers), not set"];
+            } else {
+                note(s, "write view of a texture whose pair was made without write access, not set");
+            }
             return;
         }
         if (described) {
@@ -604,7 +621,12 @@ void make_view(State& s, std::uint32_t index, const ViewSlot& slot)
         } else {
             view = D3D12_UNORDERED_ACCESS_VIEW_DESC{};
             view.Format = typed(texture->format);
-            view.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+            if (texture->volume) {
+                view.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE3D;
+                view.Texture3D.WSize = static_cast<UINT>(-1);
+            } else {
+                view.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+            }
         }
         s.device->CreateUnorderedAccessView(texture->resource.Get(), nullptr, &view, handle);
         s.view_texture[index] = resource;
