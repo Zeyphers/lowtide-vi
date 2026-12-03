@@ -715,6 +715,15 @@ std::uint32_t sync_table(State& s, Binding& binding, const BindingSide& side, st
         ViewSlot slot;
         if (!read_view(handle + std::uint64_t{index - first} * 32, slot)) {
             ++s.draw_notes["huecos de tabla sin una vista nuestra"];
+            // Un hueco no puede dejar lo que hubiera: una vista vieja de un recurso ya
+            // liberado, o un descriptor sin escribir, que la tarjeta leería igual.
+            if (s.view_serial[index] != 0 || s.view_texture.count(index) != 0) {
+                null_view(s, index);
+                s.view_serial[index] = 0;
+                s.view_texture.erase(index);
+                s.view_written.erase(index);
+                ++s.draw_notes["huecos de tabla puestos a nulo"];
+            }
             continue;
         }
         if (s.view_serial[index] != slot.serial) {
@@ -1106,7 +1115,7 @@ bool do_mesh(State& s, Binding& binding, std::uint32_t groups)
 {
     if (s.mesh_list == nullptr) {
         ++s.draws;
-        return note(s, "dibujo de mallas sin hacer: este Direct3D no los tiene");
+        return note(s, s.no_mesh ? "dibujo de mallas sin hacer: apagados con LOWTIDE_NO_MESH=1" : "dibujo de mallas sin hacer: este Direct3D no los tiene");
     }
     const HostPipeline* pipeline = begin_draw(s, binding, true);
     if (pipeline == nullptr || !bind_stages(s, binding, *pipeline, binding.graphics, false)) {
@@ -1205,7 +1214,7 @@ bool do_indirect(State& s, Binding& binding, const Op& op, std::uint32_t most)
     } else if (kind == mesh) {
         if (s.mesh_list == nullptr) {
             ++s.draws;
-            return note(s, "dibujo de mallas sin hacer: este Direct3D no los tiene");
+            return note(s, s.no_mesh ? "dibujo de mallas sin hacer: apagados con LOWTIDE_NO_MESH=1" : "dibujo de mallas sin hacer: este Direct3D no los tiene");
         }
         const HostPipeline* pipeline = begin_draw(s, binding, true);
         if (pipeline == nullptr || !bind_stages(s, binding, *pipeline, binding.graphics, false)) {
@@ -1370,8 +1379,15 @@ bool draw_start(State& s)
     s.depth_step = s.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
     s.view_serial.assign(host_views, 0);
     s.sampler_serial.assign(host_samplers, 0);
-    s.list.As(&s.mesh_list); // nulo si este Direct3D no tiene dibujos de mallas
-    null_view(s, null_view_slot);
+    wchar_t no_mesh[8] = {};
+    s.no_mesh = GetEnvironmentVariableW(L"LOWTIDE_NO_MESH", no_mesh, 8) != 0 && no_mesh[0] == L'1';
+    if (!s.no_mesh) {
+        s.list.As(&s.mesh_list); // nulo si este Direct3D no tiene dibujos de mallas
+    }
+    // Todo el espejo empieza en nulo: ninguna posición se lee sin haberse escrito.
+    for (std::uint32_t index = 0; index < host_views; ++index) {
+        null_view(s, index);
+    }
     return true;
 }
 

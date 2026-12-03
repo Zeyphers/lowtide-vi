@@ -39,6 +39,70 @@ State& state()
 
 std::atomic<bool> g_active{false};
 
+// Con LOWTIDE_DRED=1: qué pasaba cuando la tarjeta se perdió por primera vez. Un hilo mira
+// la tarjeta cada pocos milisegundos; las piezas anotan aquí lo que empiezan y acaban,
+// sin tocar el cerrojo general (las operaciones se crean en hilos aparte).
+struct Trace {
+    std::mutex mutex;
+    std::deque<std::string> recent; // lo último que acabó
+    std::map<std::uint64_t, std::pair<std::string, double>> inflight; // lo que está en marcha: qué y desde cuándo
+    std::vector<std::string> loss;                                   // la primera pérdida vista
+    std::uint64_t next_id = 1;
+    bool on = false;
+    std::atomic<std::uint64_t> presents{0};
+    std::atomic<std::uint64_t> submissions{0};
+};
+
+Trace& trace()
+{
+    static Trace all;
+    return all;
+}
+
+double clock_ms()
+{
+    LARGE_INTEGER now;
+    LARGE_INTEGER rate;
+    QueryPerformanceCounter(&now);
+    QueryPerformanceFrequency(&rate);
+    return 1000.0 * static_cast<double>(now.QuadPart) / static_cast<double>(rate.QuadPart);
+}
+
+std::uint64_t trace_begin(const std::string& what)
+{
+    Trace& t = trace();
+    if (!t.on) {
+        return 0;
+    }
+    const std::lock_guard<std::mutex> lock(t.mutex);
+    const std::uint64_t id = t.next_id++;
+    t.inflight[id] = {what, clock_ms()};
+    return id;
+}
+
+void trace_end(std::uint64_t id, const std::string& result)
+{
+    Trace& t = trace();
+    if (id == 0) {
+        return;
+    }
+    const std::lock_guard<std::mutex> lock(t.mutex);
+    const auto found = t.inflight.find(id);
+    if (found == t.inflight.end()) {
+        return;
+    }
+    char text[64];
+    std::snprintf(text, sizeof(text), " (%.0f ms) ", clock_ms() - found->second.second);
+    t.recent.push_back(found->second.first + text + result);
+    if (t.recent.size() > 24) {
+        t.recent.pop_front();
+    }
+    t.inflight.erase(found);
+}
+
+std::thread g_watchdog;
+std::atomic<bool> g_watchdog_run{false};
+
 std::string narrow(const wchar_t* text)
 {
     char out[256] = {};
@@ -65,9 +129,92 @@ void drain_messages(State& s)
     s.info->ClearStoredMessages();
 }
 
+const char* breadcrumb_name(D3D12_AUTO_BREADCRUMB_OP op)
+{
+    switch (op) {
+    case D3D12_AUTO_BREADCRUMB_OP_DRAWINSTANCED: return "dibujo";
+    case D3D12_AUTO_BREADCRUMB_OP_DRAWINDEXEDINSTANCED: return "dibujo con índices";
+    case D3D12_AUTO_BREADCRUMB_OP_EXECUTEINDIRECT: return "órdenes indirectas";
+    case D3D12_AUTO_BREADCRUMB_OP_DISPATCH: return "cálculo";
+    case D3D12_AUTO_BREADCRUMB_OP_DISPATCHMESH: return "mallas";
+    case D3D12_AUTO_BREADCRUMB_OP_COPYBUFFERREGION: return "copia de búfer";
+    case D3D12_AUTO_BREADCRUMB_OP_COPYTEXTUREREGION: return "copia de textura";
+    case D3D12_AUTO_BREADCRUMB_OP_COPYRESOURCE: return "copia de recurso";
+    case D3D12_AUTO_BREADCRUMB_OP_CLEARRENDERTARGETVIEW: return "borrado de color";
+    case D3D12_AUTO_BREADCRUMB_OP_CLEARDEPTHSTENCILVIEW: return "borrado de profundidad";
+    case D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER: return "barrera";
+    case D3D12_AUTO_BREADCRUMB_OP_PRESENT: return "presentar";
+    default: return "otra";
+    }
+}
+
+// Con LOWTIDE_DRED=1 y la tarjeta perdida: en qué lista iba, qué orden hizo la última y
+// cuál no llegó a hacer, y si hubo un fallo de página con qué recursos había cerca.
+void collect_dred(State& s)
+{
+    if (!s.dred_asked || !s.device || SUCCEEDED(s.device->GetDeviceRemovedReason()) || !s.dred.empty()) {
+        return;
+    }
+    Microsoft::WRL::ComPtr<ID3D12DeviceRemovedExtendedData1> data;
+    if (FAILED(s.device.As(&data))) {
+        s.dred.push_back("DRED: esta versión de Direct3D no da los datos de la tarjeta perdida");
+        return;
+    }
+    char line[400];
+    std::snprintf(line, sizeof(line), "DRED: la tarjeta se perdió (%#lx)", static_cast<unsigned long>(s.device->GetDeviceRemovedReason()));
+    s.dred.push_back(line);
+    D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT1 crumbs{};
+    if (SUCCEEDED(data->GetAutoBreadcrumbsOutput1(&crumbs))) {
+        int shown = 0;
+        for (const D3D12_AUTO_BREADCRUMB_NODE1* node = crumbs.pHeadAutoBreadcrumbNode; node != nullptr; node = node->pNext) {
+            const UINT done = node->pLastBreadcrumbValue != nullptr ? *node->pLastBreadcrumbValue : 0;
+            if (done >= node->BreadcrumbCount) {
+                continue; // la lista terminó entera
+            }
+            if (++shown > 8) {
+                s.dred.push_back("DRED: ... y más listas sin terminar");
+                break;
+            }
+            std::snprintf(line, sizeof(line), "DRED: lista sin terminar (cola %s, lista %s): %u de %u órdenes hechas",
+                node->pCommandQueueDebugNameA != nullptr ? node->pCommandQueueDebugNameA : "-",
+                node->pCommandListDebugNameA != nullptr ? node->pCommandListDebugNameA : "-", done, node->BreadcrumbCount);
+            s.dred.push_back(line);
+            const UINT first = done > 6 ? done - 6 : 0;
+            for (UINT at = first; at < node->BreadcrumbCount && at < done + 3 && node->pCommandHistory != nullptr; ++at) {
+                std::snprintf(line, sizeof(line), "DRED:   %s orden %u: %s (%d)", at < done ? "hecha  " : (at == done ? "EN CURSO" : "pendiente"), at,
+                    breadcrumb_name(node->pCommandHistory[at]), static_cast<int>(node->pCommandHistory[at]));
+                s.dred.push_back(line);
+            }
+        }
+        if (shown == 0) {
+            s.dred.push_back("DRED: ninguna lista de órdenes quedó a medias");
+        }
+    }
+    D3D12_DRED_PAGE_FAULT_OUTPUT1 fault{};
+    if (SUCCEEDED(data->GetPageFaultAllocationOutput1(&fault)) && fault.PageFaultVA != 0) {
+        std::snprintf(line, sizeof(line), "DRED: fallo de página en la dirección de tarjeta %#llx", static_cast<unsigned long long>(fault.PageFaultVA));
+        s.dred.push_back(line);
+        int shown = 0;
+        for (const D3D12_DRED_ALLOCATION_NODE1* node = fault.pHeadExistingAllocationNode; node != nullptr && shown < 6; node = node->pNext, ++shown) {
+            std::snprintf(line, sizeof(line), "DRED:   recurso vivo cercano: %s (tipo %d)", node->ObjectNameA != nullptr ? node->ObjectNameA : "-",
+                static_cast<int>(node->AllocationType));
+            s.dred.push_back(line);
+        }
+        shown = 0;
+        for (const D3D12_DRED_ALLOCATION_NODE1* node = fault.pHeadRecentFreedAllocationNode; node != nullptr && shown < 6; node = node->pNext, ++shown) {
+            std::snprintf(line, sizeof(line), "DRED:   recurso liberado hace poco: %s (tipo %d)", node->ObjectNameA != nullptr ? node->ObjectNameA : "-",
+                static_cast<int>(node->AllocationType));
+            s.dred.push_back(line);
+        }
+    } else {
+        s.dred.push_back("DRED: sin fallo de página registrado");
+    }
+}
+
 void fail(State& s, const char* what, HRESULT code)
 {
     drain_messages(s);
+    collect_dred(s);
     char text[160];
     std::snprintf(text, sizeof(text), "%s (código %#lx)", what, static_cast<unsigned long>(code));
     s.failure = text;
@@ -151,6 +298,7 @@ void flush(State& s)
     }
     s.pending = false;
     ++s.submissions;
+    trace().submissions.fetch_add(1, std::memory_order_relaxed);
     s.memory.finished();
 }
 
@@ -411,6 +559,17 @@ bool start(const Options& options, std::string& error)
     s.debug_asked = GetEnvironmentVariableW(L"LOWTIDE_D3D_DEBUG", wanted, 8) != 0 && wanted[0] == L'1';
     wchar_t shots[16] = {};
     s.shot_every = GetEnvironmentVariableW(L"LOWTIDE_SHOTS", shots, 16) != 0 ? static_cast<std::uint32_t>(_wtoi(shots)) : 0;
+    wchar_t dred_wanted[8] = {};
+    s.dred_asked = GetEnvironmentVariableW(L"LOWTIDE_DRED", dred_wanted, 8) != 0 && dred_wanted[0] == L'1';
+    if (s.dred_asked) {
+        ComPtr<ID3D12DeviceRemovedExtendedDataSettings1> dred;
+        if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&dred)))) {
+            dred->SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+            dred->SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+        } else {
+            s.dred_asked = false;
+        }
+    }
     if (s.debug_asked) {
         ComPtr<ID3D12Debug> debug;
         if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug)))) {
@@ -474,6 +633,37 @@ bool start(const Options& options, std::string& error)
     draw_start(s); // sin sus montones, los dibujos se cuentan y no se hacen
     s.started = true;
     g_active.store(true, std::memory_order_release);
+    if (s.dred_asked) {
+        Trace& t = trace();
+        t.on = true;
+        g_watchdog_run.store(true);
+        g_watchdog = std::thread([device = s.device] {
+            const double origin = clock_ms();
+            while (g_watchdog_run.load()) {
+                const HRESULT reason = device->GetDeviceRemovedReason();
+                if (FAILED(reason)) {
+                    Trace& t = trace();
+                    const std::lock_guard<std::mutex> lock(t.mutex);
+                    char line[300];
+                    std::snprintf(line, sizeof(line),
+                        "primera señal de pérdida: a los %.0f ms del arranque de la tarjeta, motivo %#lx, %llu fotogramas presentados, %llu envíos",
+                        clock_ms() - origin, static_cast<unsigned long>(reason),
+                        static_cast<unsigned long long>(t.presents.load()), static_cast<unsigned long long>(t.submissions.load()));
+                    t.loss.push_back(line);
+                    const double now = clock_ms();
+                    for (const auto& [id, what] : t.inflight) {
+                        std::snprintf(line, sizeof(line), "  en marcha desde hace %.0f ms: ", now - what.second);
+                        t.loss.push_back(line + what.first);
+                    }
+                    for (const std::string& done : t.recent) {
+                        t.loss.push_back("  acabó antes: " + done);
+                    }
+                    return;
+                }
+                Sleep(2);
+            }
+        });
+    }
     return true;
 }
 
@@ -495,6 +685,10 @@ void stop()
     draw_stop(s);
     compose_stop(s);
     s.memory.stop();
+    g_watchdog_run.store(false);
+    if (g_watchdog.joinable()) {
+        g_watchdog.join();
+    }
     s.info.Reset();
     s.last_presented = nullptr;
     s.swap_chain.Reset();
@@ -521,15 +715,6 @@ bool active()
 // enviada la pone. Nulo si no se pudo (el motivo queda contado).
 namespace {
 
-double clock_ms()
-{
-    LARGE_INTEGER now;
-    LARGE_INTEGER rate;
-    QueryPerformanceCounter(&now);
-    QueryPerformanceFrequency(&rate);
-    return 1000.0 * static_cast<double>(now.QuadPart) / static_cast<double>(rate.QuadPart);
-}
-
 // Los hilos que crean operaciones de dibujo.
 class Makers {
 public:
@@ -539,7 +724,12 @@ public:
     {
         const std::lock_guard<std::mutex> lock(mutex_);
         if (threads_.empty()) {
-            const unsigned count = std::clamp(std::thread::hardware_concurrency() / 2, 2u, 6u);
+            unsigned count = std::clamp(std::thread::hardware_concurrency() / 2, 2u, 6u);
+            // LOWTIDE_MAKERS=<n>: cuántos hilos crean operaciones a la vez (para probar si crearlas en paralelo pierde la tarjeta).
+            wchar_t wanted[8] = {};
+            if (GetEnvironmentVariableW(L"LOWTIDE_MAKERS", wanted, 8) != 0) {
+                count = std::clamp(static_cast<unsigned>(_wtoi(wanted)), 1u, 16u);
+            }
             for (unsigned index = 0; index < count; ++index) {
                 threads_.emplace_back([this] { run(); });
             }
@@ -618,7 +808,12 @@ const HostPipeline* internal::pipeline_for(State& s, const PipelineDescription* 
         // operación mientras tanto.
         g_makers.add([fresh, copy = *description, targets = key.second, device = s.device] {
             const double before = clock_ms();
+            char label[96];
+            std::snprintf(label, sizeof(label), "operación %p (%s)", static_cast<const void*>(fresh.get()),
+                copy.stages[stage_compute] != nullptr ? "cálculo" : (copy.stages[stage_mesh] != nullptr ? "mallas" : "dibujo"));
+            const std::uint64_t traced = trace_begin(label);
             const bool usable = make_pipeline(device.Get(), copy, targets, fresh->pipeline, fresh->why);
+            trace_end(traced, usable ? "bien" : "no se pudo: " + fresh->why);
             fresh->ms = clock_ms() - before;
             fresh->status.store(usable ? 1 : 2, std::memory_order_release);
         });
@@ -1042,6 +1237,7 @@ void present(This source, This overlay_title)
             return;
         }
         ++s.presents_shown;
+        trace().presents.fetch_add(1, std::memory_order_relaxed);
         if (s.shot_every != 0 && s.presents % s.shot_every == 0) {
             // Una captura de lo que acaba de salir en la ventana, a tamaño reducido.
             DXGI_SWAP_CHAIN_DESC1 chain{};
@@ -1116,6 +1312,16 @@ std::vector<std::string> summary()
         return out;
     }
     out.push_back("tarjeta: " + s.adapter + (s.failure.empty() ? "" : "; DEJÓ DE FUNCIONAR: " + s.failure));
+    for (const std::string& line : s.dred) {
+        out.push_back("tarjeta, " + line);
+    }
+    {
+        Trace& t = trace();
+        const std::lock_guard<std::mutex> trace_lock(t.mutex);
+        for (const std::string& line : t.loss) {
+            out.push_back("tarjeta, " + line);
+        }
+    }
     if (s.debug_asked) {
         out.push_back(s.debug_on ? "tarjeta, capa de diagnóstico de Direct3D puesta: " + std::to_string(s.messages.size()) +
                                        " mensajes distintos"

@@ -30,7 +30,7 @@ namespace lt::graphics::host {
 // consola; el anfitrión la conecta).
 struct Located {
     std::uint64_t lot = 0;
-    void* section = nullptr;
+    void* base = nullptr; // una vista del lote entero, que vive hasta el final
     std::uint64_t lot_bytes = 0;
     std::uint64_t offset = 0;
     std::uint64_t run = 0;

@@ -80,6 +80,7 @@ struct Section {
     // Una vista de la sección entera, para escribir en sus páginas aunque el juego no las
     // tenga mostradas en ningún sitio. Se crea la primera vez que hace falta.
     std::uint8_t* window = nullptr;
+    bool held = false; // la tarjeta ya conoce su vista: se guarda hasta el final
 
     ~Section()
     {
@@ -118,6 +119,9 @@ struct State {
     std::uint64_t backed_bytes = 0;
     std::unordered_map<std::size_t, Slice> pages;  // las páginas del juego, por número
     std::size_t next_page = frames_per_page;       // el número 0 significa "ninguna"
+    // Los lotes cuya vista entera se dio a la tarjeta: puede seguir leyéndolos por esa
+    // dirección aunque el juego los suelte, así que la vista no se quita.
+    std::vector<std::shared_ptr<Section>> card_held;
     std::uint64_t physical_bytes = 0;
     std::uint64_t physical_used_bytes = 0;
 
@@ -780,11 +784,22 @@ bool memory_locate(std::uint64_t address, MemoryPlace& out)
     if (address >= found->first + found->second.size) {
         return false;
     }
-    const Section& section = *found->second.slice.section;
+    Section& section = *found->second.slice.section;
     out.lot = section.id;
-    out.section = section.handle;
     out.lot_bytes = section.bytes;
     out.openable = section.committed;
+    out.base = nullptr;
+    if (section.committed) {
+        if (section.window == nullptr) {
+            section.window = static_cast<std::uint8_t*>(MapViewOfFile(section.handle, FILE_MAP_WRITE, 0, 0, 0));
+        }
+        if (section.window != nullptr && !section.held) {
+            section.held = true;
+            memory.card_held.push_back(found->second.slice.section);
+        }
+        out.base = section.window;
+        out.openable = section.window != nullptr;
+    }
     out.offset = std::uint64_t{found->second.slice.index} * page_bytes + (address - found->first);
     out.run = found->first + found->second.size - address;
     // Las vistas que siguen, si continúan el mismo lote en orden, alargan el tramo.
@@ -871,6 +886,7 @@ void memory_reset(const MemoryOptions& options)
         }
     }
     memory.views.clear();
+    memory.card_held.clear();
     for (const auto& [base, region] : memory.regions) {
         VirtualFree(reinterpret_cast<void*>(base), 0, MEM_RELEASE);
     }

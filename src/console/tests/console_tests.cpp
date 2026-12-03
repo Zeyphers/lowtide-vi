@@ -103,8 +103,12 @@ void test_virtual()
     // las que reciben la memoria después, no.
     MemoryPlace where;
     LT_CHECK(memory_locate(address_of(plain) + 4096, where));
-    LT_CHECK(where.openable && where.section != nullptr);
+    LT_CHECK(where.openable && where.base != nullptr);
     LT_CHECK_EQ(where.offset, std::uint64_t{4096});
+    // La vista del lote entero muestra la misma memoria que el juego.
+    const auto* plain_lot = static_cast<const unsigned char*>(where.base);
+    static_cast<unsigned char*>(plain)[4096] = 0x3C;
+    LT_CHECK_EQ(plain_lot[where.offset], 0x3Cu);
     LT_CHECK_EQ(where.run, std::uint64_t{(1 << 20) - 4096});
     LT_CHECK(memory_locate(address_of(big), where));
     LT_CHECK_EQ(where.lot_bytes, std::uint64_t{4 << 20});
@@ -122,6 +126,8 @@ void test_virtual()
     totals = memory_totals();
     LT_CHECK_EQ(totals.committed_bytes, std::uint64_t{(1 << 16) * 2 + (4 << 20) + (1 << 16)});
     LT_CHECK(!memory_locate(address_of(plain), where));
+    // La vista que vio la tarjeta sigue en pie aunque el juego suelte la reserva.
+    LT_CHECK_EQ(plain_lot[(1 << 20) - 1], 0x5Au);
     LT_CHECK_EQ(totals.backed_bytes, std::uint64_t{4 << 20});
     // Quitarle la memoria a un trozo de un lote se contesta que sí y se queda como está.
     LT_CHECK(release(static_cast<char*>(big) + (1 << 16), 1 << 16, MEM_DECOMMIT));
@@ -232,7 +238,8 @@ void test_physical()
     // desde cualquier punto el tramo llega hasta el final de la cuarta.
     MemoryPlace place;
     LT_CHECK(memory_locate(reinterpret_cast<std::uint64_t>(window) + page + 100, place));
-    LT_CHECK(place.section != nullptr && place.lot != 0 && place.openable);
+    LT_CHECK(place.base != nullptr && place.lot != 0 && place.openable);
+    LT_CHECK_EQ(static_cast<const std::uint8_t*>(place.base)[place.offset], std::uint8_t{0x11});
     LT_CHECK_EQ(place.lot_bytes, std::uint64_t{8 * page});
     LT_CHECK_EQ(place.offset, std::uint64_t{page + 100});
     LT_CHECK_EQ(place.run, std::uint64_t{3 * page - 100});

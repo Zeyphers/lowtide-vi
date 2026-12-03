@@ -602,7 +602,7 @@ int command_run(const RunOptions& options)
                 return false;
             }
             out.lot = place.lot;
-            out.section = place.section;
+            out.base = place.base;
             out.lot_bytes = place.lot_bytes;
             out.offset = place.offset;
             out.run = place.run;
